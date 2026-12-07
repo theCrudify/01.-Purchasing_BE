@@ -2,11 +2,46 @@ import type { Db } from '../../core/db'
 import type { ListQuery } from '../../core/list-query'
 import type { Actor } from '../../core/types'
 import { HttpError, forbidden } from '../../core/errors'
+import type { Queryable } from '../../core/db'
 import { submitForApproval } from '../approval/approval.engine'
-import { assignNumber, changeStatus, createDraft, loadDocument } from '../document/document.core'
+import { assignNumber, changeStatus, createDraft, loadDocument, type DocRow, type WfActor } from '../document/document.core'
 import { DocumentRepository } from '../document/document.repository'
+import { registerDocType } from '../document/document.registry'
+import { EDITABLE_STATUSES } from '../document/document.schema'
 import { ProcurementRepository } from './procurement.repository'
 import type { CtrCreate, GrCreate, PoCreate, PrCreate, QuoCreate, RfqCreate } from './procurement.schema'
+
+const rule = (msg: string) => new HttpError(422, 'RULE_VIOLATION', msg)
+
+/** Move the PO along with its receipts: first receipt issues an approved PO, then PARTIALLY_RECEIVED → RECEIVED. */
+async function syncPoReceipt(q: Queryable, actor: WfActor, poId: number) {
+  const repo = new ProcurementRepository(q)
+  const docRepo = new DocumentRepository(q)
+  const state = await repo.poReceiptState(poId)
+  const target = state === 'FULL' ? 'RECEIVED' : state === 'PARTIAL' ? 'PARTIALLY_RECEIVED' : null
+  if (!target) return
+  let po = (await docRepo.byId(poId))!
+  if (po.status === 'APPROVED') po = { ...po, ...(await changeStatus(q, actor, poId, 'ISSUED', { remarks: 'Issued with the first goods receipt' })) }
+  if (po.status !== target && (await docRepo.transition('PO', po.status, target)))
+    await changeStatus(q, actor, poId, target, { remarks: target === 'RECEIVED' ? 'All lines received' : 'Partially received' })
+}
+
+registerDocType('GR', {
+  afterStatusChange: async (q, e) => {
+    if (e.to !== 'POSTED' && !(e.from === 'POSTED' && e.to === 'CANCELLED')) return
+    const poId = await new ProcurementRepository(q).grPo(e.documentId)
+    if (poId) await syncPoReceipt(q, e.actor, poId)
+  },
+})
+
+// An approved PO that covers every remaining quantity of a PR closes that PR.
+registerDocType('PO', {
+  onApprovalFinished: async (q, e) => {
+    if (e.outcome !== 'APPROVED') return
+    for (const prId of await new ProcurementRepository(q).fullyOrderedPrs(e.documentId))
+      await changeStatus(q, e.actor, prId, 'CLOSED', { remarks: 'Fully ordered' })
+  },
+})
 
 export class ProcurementService {
   constructor(private db: Db, private actor: Actor) {}
@@ -22,6 +57,52 @@ export class ProcurementService {
     }
     if (!given) throw new HttpError(422, 'VALIDATION', 'Vendor / Business Partner is required')
     return repo.resolveBpId(given)
+  }
+
+  private can(p: string) { return this.actor.permissions.has(p) }
+
+  /** Only drafts / returned documents change, and only by their owner or a <DocType>.MANAGE holder. */
+  private assertEditable(d: DocRow) {
+    if (!EDITABLE_STATUSES.has(d.status)) throw rule(`${d.docNo ?? d.docType} is ${d.status}: it can no longer be edited.`)
+    if (d.ownerUserId !== this.actor.id && !this.can(`${d.docType}.MANAGE`)) throw forbidden('Only the owner can edit this document')
+  }
+
+  /** Lifecycle step outside the approval: check type + permission, then move the status. */
+  private step(publicId: string, docType: string, perm: string, to: string, remarks: string, extra?: (q: Queryable, d: DocRow) => Promise<void>) {
+    return this.db.session(this.actor, async (q) => {
+      const d = await loadDocument(q, this.actor, publicId, { lock: true })
+      if (d.docType !== docType) throw rule(`Not a ${docType}`)
+      if (!this.can(perm) && !(docType === 'PR' && d.ownerUserId === this.actor.id)) throw forbidden(`Requires ${perm}`)
+      await changeStatus(q, this.actor, d.id, to, { remarks })
+      await extra?.(q, d)
+      return { id: d.publicId, status: to }
+    })
+  }
+
+  issuePo(publicId: string, remarks?: string) {
+    return this.step(publicId, 'PO', 'PO.MANAGE', 'ISSUED', remarks || 'Issued to vendor', (q, d) =>
+      q.query(`UPDATE tr_purchase_order SET "IssuedAt"=now() WHERE "DocumentId"=$1`, [d.id]).then(() => undefined))
+  }
+  closePo(publicId: string, remarks?: string) { return this.step(publicId, 'PO', 'PO.MANAGE', 'CLOSED', remarks || 'Closed') }
+  closePr(publicId: string, remarks?: string) { return this.step(publicId, 'PR', 'PR.MANAGE', 'CLOSED', remarks || 'Closed by requester') }
+  closeRfq(publicId: string, remarks?: string) { return this.step(publicId, 'RFQ', 'RFQ.MANAGE', 'CLOSED', remarks || 'Quotation period closed') }
+
+  /** Award one quotation: the others of the same RFQ become NOT_AWARDED and a still-open RFQ is closed. */
+  awardQuo(publicId: string, remarks?: string) {
+    return this.step(publicId, 'QUO', 'RFQ.MANAGE', 'AWARDED', remarks || 'Awarded', async (q, d) => {
+      const repo = new ProcurementRepository(q)
+      for (const id of await repo.rivalQuotations(d.id)) await changeStatus(q, this.actor, id, 'NOT_AWARDED', { remarks: `Another quotation was awarded (${d.docNo})` })
+      const rfq = await repo.quotationRfq(d.id)
+      if (rfq?.rfqStatus === 'PUBLISHED') await changeStatus(q, this.actor, rfq.rfqId, 'CLOSED', { remarks: `Awarded to ${d.docNo}` })
+    })
+  }
+
+  rfqQuotations(publicId: string) {
+    return this.db.session(this.actor, async (q) => {
+      const d = await loadDocument(q, this.actor, publicId)
+      if (d.docType !== 'RFQ') throw rule('Not an RFQ')
+      return new ProcurementRepository(q).rfqQuotations(d.id)
+    })
   }
 
   private async bpScope(q: Parameters<Parameters<Db['session']>[1]>[0]) {
@@ -167,6 +248,7 @@ export class ProcurementService {
   updatePr(publicId: string, d: PrCreate) {
     return this.db.session(this.actor, async (q) => {
       const curr = await loadDocument(q, this.actor, publicId, { lock: true })
+      this.assertEditable(curr)
       const repo = new ProcurementRepository(q)
       await q.query(
         `UPDATE tr_document SET "Title"=$2, "DepartmentId"=$3, "CurrencyCode"=$4, "Remarks"=$5, "UpdatedBy"=$6, "Version"="Version"+1 WHERE "Id"=$1`,
@@ -181,6 +263,7 @@ export class ProcurementService {
   updateRfq(publicId: string, d: RfqCreate) {
     return this.db.session(this.actor, async (q) => {
       const curr = await loadDocument(q, this.actor, publicId, { lock: true })
+      this.assertEditable(curr)
       const repo = new ProcurementRepository(q)
       await q.query(
         `UPDATE tr_document SET "Title"=$2, "DepartmentId"=$3, "CurrencyCode"=$4, "Remarks"=$5, "UpdatedBy"=$6, "Version"="Version"+1 WHERE "Id"=$1`,
@@ -195,6 +278,7 @@ export class ProcurementService {
   updateQuo(publicId: string, d: QuoCreate) {
     return this.db.session(this.actor, async (q) => {
       const curr = await loadDocument(q, this.actor, publicId, { lock: true })
+      this.assertEditable(curr)
       const repo = new ProcurementRepository(q)
       const bpId = await this.quoBpId(q, d.bpId)
       await q.query(
@@ -210,6 +294,7 @@ export class ProcurementService {
   updateCtr(publicId: string, d: CtrCreate) {
     return this.db.session(this.actor, async (q) => {
       const curr = await loadDocument(q, this.actor, publicId, { lock: true })
+      this.assertEditable(curr)
       const repo = new ProcurementRepository(q)
       const bpId = await repo.resolveBpId(d.bpId)
       await q.query(
@@ -225,6 +310,7 @@ export class ProcurementService {
   updatePo(publicId: string, d: PoCreate) {
     return this.db.session(this.actor, async (q) => {
       const curr = await loadDocument(q, this.actor, publicId, { lock: true })
+      this.assertEditable(curr)
       const repo = new ProcurementRepository(q)
       const bpId = await repo.resolveBpId(d.bpId)
       await q.query(
@@ -240,6 +326,7 @@ export class ProcurementService {
   updateGr(publicId: string, d: GrCreate) {
     return this.db.session(this.actor, async (q) => {
       const curr = await loadDocument(q, this.actor, publicId, { lock: true })
+      this.assertEditable(curr)
       const repo = new ProcurementRepository(q)
       await q.query(
         `UPDATE tr_document SET "Title"=$2, "DocDate"=$3, "Remarks"=$4, "UpdatedBy"=$5, "Version"="Version"+1 WHERE "Id"=$1`,

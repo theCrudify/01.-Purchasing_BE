@@ -10,6 +10,7 @@ const svc = (c: C) => new DocumentService(c.get('db'), c.get('actor'))
 
 export const documentController = {
   get: async (c: C, id: string) => c.json({ data: await svc(c).get(id) }),
+  related: async (c: C, id: string) => c.json({ data: await svc(c).related(id) }),
   attachments: async (c: C, id: string) => c.json({ data: await svc(c).attachments(id) }),
   addAttachment: async (c: C, id: string) => {
     const parsed = attachmentForm.safeParse(await c.req.parseBody())

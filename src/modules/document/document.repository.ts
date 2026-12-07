@@ -163,6 +163,38 @@ export class DocumentRepository {
     )
   }
 
+  /**
+   * Documents linked to this one through the business flow (PR → RFQ → QUO → PO ← CTR, PO → GR / INV → PAY, CA → STL / PAY,
+   * RMB → PAY). `relation` is 'source' for upstream documents and 'derived' for downstream ones. Visibility is the caller's job.
+   */
+  async related(docId: number) {
+    return this.q.query<{ id: number; publicId: string; docType: string; docNo: string | null; title: string | null; status: string; totalAmount: string; currencyCode: string; docDate: string; relation: 'source' | 'derived' }>(
+      `WITH edges(src, dst) AS (
+         SELECT DISTINCT prl."PurchaseRequestId", rl."RfqId" FROM tr_rfq_line rl JOIN tr_purchase_request_line prl ON prl."Id" = rl."PurchaseRequestLineId"
+          WHERE prl."PurchaseRequestId" = $1 OR rl."RfqId" = $1
+         UNION SELECT DISTINCT prl."PurchaseRequestId", pol."PurchaseOrderId" FROM tr_purchase_order_line pol JOIN tr_purchase_request_line prl ON prl."Id" = pol."PurchaseRequestLineId"
+          WHERE prl."PurchaseRequestId" = $1 OR pol."PurchaseOrderId" = $1
+         UNION SELECT p."RfqId", q."DocumentId" FROM tr_quotation q JOIN tr_rfq_participant p ON p."Id" = q."RfqParticipantId"
+          WHERE p."RfqId" = $1 OR q."DocumentId" = $1
+         UNION SELECT po."QuotationId", po."DocumentId" FROM tr_purchase_order po WHERE po."QuotationId" IS NOT NULL AND (po."QuotationId" = $1 OR po."DocumentId" = $1)
+         UNION SELECT po."ContractId", po."DocumentId" FROM tr_purchase_order po WHERE po."ContractId" IS NOT NULL AND (po."ContractId" = $1 OR po."DocumentId" = $1)
+         UNION SELECT g."PurchaseOrderId", g."DocumentId" FROM tr_goods_receipt g WHERE g."PurchaseOrderId" = $1 OR g."DocumentId" = $1
+         UNION SELECT i."PurchaseOrderId", i."DocumentId" FROM tr_ap_invoice i WHERE i."PurchaseOrderId" IS NOT NULL AND (i."PurchaseOrderId" = $1 OR i."DocumentId" = $1)
+         UNION SELECT s."CashAdvanceId", s."DocumentId" FROM tr_settlement s WHERE s."CashAdvanceId" = $1 OR s."DocumentId" = $1
+         UNION SELECT a."TargetDocumentId", a."PaymentId" FROM tr_payment_allocation a WHERE a."TargetDocumentId" = $1 OR a."PaymentId" = $1
+       )
+       SELECT d."Id" AS id, d."PublicId" AS "publicId", d."DocType" AS "docType", d."DocNo" AS "docNo", d."Title" AS title,
+              d."Status" AS status, d."TotalAmount" AS "totalAmount", d."CurrencyCode" AS "currencyCode",
+              to_char(d."DocDate", 'YYYY-MM-DD') AS "docDate",
+              CASE WHEN e.dst = $1 THEN 'source' ELSE 'derived' END AS relation
+         FROM edges e
+         JOIN tr_document d ON d."Id" = CASE WHEN e.dst = $1 THEN e.src ELSE e.dst END
+        WHERE NOT d."IsDeleted"
+        ORDER BY relation DESC, d."DocDate", d."Id"`,
+      [docId]
+    )
+  }
+
   async subtypeDetail(docId: number, docType: string) {
     const viewByType: Record<string, string> = {
       PR: 'vw_doc_pr',
@@ -192,8 +224,12 @@ export class DocumentRepository {
                   l."Description" AS description, l."CategoryId" AS "categoryId", c."Name" AS "categoryName",
                   l."UomId" AS "uomId", u."Code" AS "uomCode", l."Quantity" AS quantity,
                   l."EstimatedUnitPrice" AS "estimatedUnitPrice", l."EstimatedUnitPrice" AS "unitPrice",
-                  round(l."Quantity" * COALESCE(l."EstimatedUnitPrice", 0), 2) AS "lineTotal"
+                  round(l."Quantity" * COALESCE(l."EstimatedUnitPrice", 0), 2) AS "lineTotal",
+                  l."Detail" AS specification, l."Purpose" AS purpose,
+                  to_char(l."RequiredDate", 'YYYY-MM-DD') AS "requiredDate", to_char(l."EtaDate", 'YYYY-MM-DD') AS "etaDate", l."InventoryQty" AS "inventoryQty",
+                  p."OrderedQty" AS "orderedQty", greatest(l."Quantity" - p."OrderedQty", 0) AS "remainingQty"
              FROM tr_purchase_request_line l
+             JOIN vw_pr_line_progress p ON p."Id" = l."Id"
              JOIN mst_uom u ON u."Id" = l."UomId"
              LEFT JOIN mst_item i ON i."Id" = l."ItemId"
              LEFT JOIN mst_category c ON c."Id" = l."CategoryId"
@@ -204,7 +240,8 @@ export class DocumentRepository {
         return this.q.query(
           `SELECT l."Id" AS id, l."LineNum" AS "lineNum", l."ItemId" AS "itemId", i."Code" AS "itemCode",
                   l."Description" AS description, l."CategoryId" AS "categoryId", c."Name" AS "categoryName",
-                  l."UomId" AS "uomId", u."Code" AS "uomCode", l."Quantity" AS quantity, l."Specification" AS specification
+                  l."UomId" AS "uomId", u."Code" AS "uomCode", l."Quantity" AS quantity, l."Specification" AS specification,
+                  l."PurchaseRequestLineId" AS "prLineId"
              FROM tr_rfq_line l
              JOIN mst_category c ON c."Id" = l."CategoryId"
              JOIN mst_uom u ON u."Id" = l."UomId"
@@ -216,7 +253,8 @@ export class DocumentRepository {
         return this.q.query(
           `SELECT l."Id" AS id, rl."LineNum" AS "lineNum", l."RfqLineId" AS "rfqLineId",
                   rl."ItemId" AS "itemId", i."Code" AS "itemCode", i."Name" AS "itemName",
-                  rl."Description" AS description, u."Code" AS "uomCode",
+                  rl."Description" AS description, rl."UomId" AS "uomId", u."Code" AS "uomCode",
+                  rl."PurchaseRequestLineId" AS "prLineId", rl."Specification" AS specification,
                   l."Quantity" AS quantity, l."UnitPrice" AS "unitPrice", l."DiscountPercent" AS "discountPercent",
                   l."LineAmount" AS "lineTotal", l."LeadTimeDays" AS "leadTimeDays"
              FROM tr_quotation_line l
@@ -244,8 +282,11 @@ export class DocumentRepository {
           `SELECT l."Id" AS id, l."LineNum" AS "lineNum", l."ItemId" AS "itemId", i."Code" AS "itemCode",
                   l."Description" AS description, l."UomId" AS "uomId", u."Code" AS "uomCode",
                   l."Quantity" AS quantity, l."UnitPrice" AS "unitPrice", l."DiscountPercent" AS "discountPercent",
-                  l."LineAmount" AS "lineTotal", l."VatAmount" AS "vatAmount"
+                  l."LineAmount" AS "lineTotal", l."VatAmount" AS "vatAmount",
+                  l."PurchaseRequestLineId" AS "prLineId", l."QuotationLineId" AS "quotationLineId", l."ContractLineId" AS "contractLineId",
+                  p."ReceivedQty" AS "receivedQty", greatest(l."Quantity" - p."ReceivedQty", 0) AS "remainingQty"
              FROM tr_purchase_order_line l
+             JOIN vw_po_line_progress p ON p."Id" = l."Id"
              JOIN mst_uom u ON u."Id" = l."UomId"
              LEFT JOIN mst_item i ON i."Id" = l."ItemId"
             WHERE l."PurchaseOrderId"=$1 ORDER BY l."LineNum"`,

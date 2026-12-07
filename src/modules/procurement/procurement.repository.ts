@@ -1,5 +1,8 @@
 import type { Queryable } from '../../core/db'
-import { conflict, forbidden, notFound } from '../../core/errors'
+import { HttpError, conflict, forbidden, notFound } from '../../core/errors'
+
+const rule = (msg: string) => new HttpError(422, 'RULE_VIOLATION', msg)
+const qty = (v: unknown) => Number(Number(v).toFixed(4))
 import { runList, type ListConfig, type ListQuery } from '../../core/list-query'
 import {
   ctrList,
@@ -85,8 +88,9 @@ export class ProcurementRepository {
       total += amt
       await this.q.query(
         `INSERT INTO tr_purchase_request_line
-          ("PurchaseRequestId","LineNum","ItemId","Description","CategoryId","UomId","Quantity","EstimatedUnitPrice","RequiredDate")
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+          ("PurchaseRequestId","LineNum","ItemId","Description","CategoryId","UomId","Quantity","EstimatedUnitPrice","RequiredDate",
+           "Detail","Purpose","EtaDate","InventoryQty")
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
         [
           docId,
           i + 1,
@@ -96,7 +100,11 @@ export class ProcurementRepository {
           l.uomId,
           l.quantity,
           l.estimatedUnitPrice ?? 0,
-          d.requiredDate,
+          l.requiredDate ?? d.requiredDate,
+          l.detail ?? null,
+          l.purpose ?? null,
+          l.etaDate ?? null,
+          l.inventoryQty ?? null,
         ]
       )
     }
@@ -109,8 +117,10 @@ export class ProcurementRepository {
               l."Description" AS description, l."UomId" AS "uomId", u."Code" AS "uomCode",
               l."Quantity" AS quantity, l."EstimatedUnitPrice" AS "estimatedUnitPrice",
               round(l."Quantity" * COALESCE(l."EstimatedUnitPrice", 0), 2) AS "lineTotal",
-              l."OrderedQty" AS "orderedQty", l."LineStatus" AS "lineStatus"
+              p."OrderedQty" AS "orderedQty", p."RfqQty" AS "rfqQty", greatest(l."Quantity" - p."OrderedQty", 0) AS "remainingQty",
+              l."CategoryId" AS "categoryId", l."Detail" AS detail
          FROM tr_purchase_request_line l
+         JOIN vw_pr_line_progress p ON p."Id" = l."Id"
          JOIN mst_uom u ON u."Id" = l."UomId"
          LEFT JOIN mst_item i ON i."Id" = l."ItemId"
         WHERE l."PurchaseRequestId"=$1 ORDER BY l."LineNum"`,
@@ -125,10 +135,11 @@ export class ProcurementRepository {
       [docId, new Date(d.submissionDeadline).toISOString(), d.quoteValidityDays, d.evaluationMethod, d.terms ?? null]
     )
     for (const [i, l] of d.lines.entries()) {
+      if (l.prLineId) await this.approvedPrLine(l.prLineId)
       await this.q.query(
-        `INSERT INTO tr_rfq_line ("RfqId","LineNum","ItemId","Description","CategoryId","UomId","Quantity","Specification")
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
-        [docId, i + 1, l.itemId ?? null, l.description, l.categoryId, l.uomId, l.quantity, l.specification ?? null]
+        `INSERT INTO tr_rfq_line ("RfqId","LineNum","ItemId","Description","CategoryId","UomId","Quantity","Specification","PurchaseRequestLineId")
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+        [docId, i + 1, l.itemId ?? null, l.description, l.categoryId, l.uomId, l.quantity, l.specification ?? null, l.prLineId ?? null]
       )
     }
     for (const vPub of d.vendorIds ?? []) {
@@ -242,7 +253,62 @@ export class ProcurementRepository {
     await this.q.query(`UPDATE tr_document SET "TotalAmount"=$2 WHERE "Id"=$1`, [docId, Number(targetAmt).toFixed(2)])
   }
 
+  /** PR line of an approved, live PR (sourcing is only allowed from approved requests). */
+  private async approvedPrLine(prLineId: number) {
+    const r = (await this.q.query<{ quantity: string; orderedQty: string; status: string; docNo: string; lineNum: number }>(
+      `SELECT p."Quantity" AS quantity, p."OrderedQty" AS "orderedQty", d."Status" AS status, d."DocNo" AS "docNo", l."LineNum" AS "lineNum"
+         FROM vw_pr_line_progress p
+         JOIN tr_purchase_request_line l ON l."Id" = p."Id"
+         JOIN tr_document d ON d."Id" = p."PurchaseRequestId"
+        WHERE p."Id"=$1 AND NOT d."IsDeleted"`, [prLineId]))[0]
+    if (!r) throw notFound('Purchase Request line')
+    if (r.status !== 'APPROVED') throw rule(`${r.docNo} is ${r.status}: only an approved PR can be sourced.`)
+    return r
+  }
+
+  /** Source documents of a PO: awarded quotation / approved contract of the same vendor. Returns their internal ids. */
+  private async poSources(d: PoCreate, bpId: number) {
+    const src = async (publicId: string, docType: string, okStatus: string[], label: string) => {
+      const r = (await this.q.query<{ id: number; status: string; bpId: number; docNo: string }>(
+        `SELECT "Id" AS id, "Status" AS status, "BpId" AS "bpId", "DocNo" AS "docNo" FROM tr_document
+          WHERE "PublicId"=$1 AND "DocType"=$2 AND NOT "IsDeleted"`, [publicId, docType]))[0]
+      if (!r) throw notFound(label)
+      if (!okStatus.includes(r.status)) throw rule(`${label} ${r.docNo} is ${r.status}: a PO can only be placed on an ${okStatus.join(' / ').toLowerCase()} ${label.toLowerCase()}.`)
+      if (r.bpId !== bpId) throw rule(`${label} ${r.docNo} belongs to another vendor.`)
+      return r.id
+    }
+    const quotationId = d.quotationId ? await src(d.quotationId, 'QUO', ['AWARDED'], 'Quotation') : null
+    const contractId = d.contractId ? await src(d.contractId, 'CTR', ['APPROVED'], 'Contract') : null
+    if (contractId) {
+      const c = (await this.q.query<{ ok: boolean }>(`SELECT CURRENT_DATE BETWEEN "StartDate" AND "EndDate" AS ok FROM tr_purchase_contract WHERE "DocumentId"=$1`, [contractId]))[0]
+      if (!c?.ok) throw rule('The contract is outside its validity period.')
+    }
+    // per-line references must point into the named source document, and PR lines must still have quantity left
+    const wantPr = new Map<number, number>()
+    for (const l of d.lines) {
+      if (l.quotationLineId) {
+        if (!quotationId) throw rule('A quotation line was given without its quotation.')
+        const ok = await this.q.query(`SELECT 1 FROM tr_quotation_line WHERE "Id"=$1 AND "QuotationId"=$2`, [l.quotationLineId, quotationId])
+        if (!ok.length) throw rule('A line does not belong to the selected quotation.')
+      }
+      if (l.contractLineId) {
+        if (!contractId) throw rule('A contract line was given without its contract.')
+        const ok = await this.q.query(`SELECT 1 FROM tr_purchase_contract_line WHERE "Id"=$1 AND "ContractId"=$2`, [l.contractLineId, contractId])
+        if (!ok.length) throw rule('A line does not belong to the selected contract.')
+      }
+      if (l.prLineId) wantPr.set(l.prLineId, (wantPr.get(l.prLineId) ?? 0) + Number(l.quantity))
+    }
+    for (const [prLineId, want] of wantPr) {
+      const r = await this.approvedPrLine(prLineId)
+      const left = qty(Number(r.quantity) - Number(r.orderedQty))
+      if (qty(want) > left) throw rule(`${r.docNo} line ${r.lineNum}: only ${left} left to order (asked ${qty(want)}).`)
+    }
+    return { quotationId, contractId }
+  }
+
   async insertPo(docId: number, d: PoCreate) {
+    const bpId = (await this.q.query<{ bpId: number }>(`SELECT "BpId" AS "bpId" FROM tr_document WHERE "Id"=$1`, [docId]))[0]!.bpId
+    const { quotationId, contractId } = await this.poSources(d, bpId)
     let subtotal = 0
     const computedLines: { l: PoCreate['lines'][number]; lineAmt: number; vatAmt: number }[] = []
     for (const l of d.lines) {
@@ -259,8 +325,8 @@ export class ProcurementRepository {
     await this.q.query(
       `INSERT INTO tr_purchase_order
         ("DocumentId","PurchaseClassId","PaymentTermId","PoType","BpReference","ShippingMethod","DeliveryDate","DeliveryAddress",
-         "SubtotalAmount","DiscountAmount","FreightAmount","VatAmount","GrandTotal")
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,0,$10,$11,$12)`,
+         "SubtotalAmount","DiscountAmount","FreightAmount","VatAmount","GrandTotal","QuotationId","ContractId")
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,0,$10,$11,$12,$13,$14)`,
       [
         docId,
         d.purchaseClassId,
@@ -274,14 +340,17 @@ export class ProcurementRepository {
         freight.toFixed(2),
         vatTotal.toFixed(2),
         grandTotal.toFixed(2),
+        quotationId,
+        contractId,
       ]
     )
 
     for (const [i, { l, lineAmt, vatAmt }] of computedLines.entries()) {
       await this.q.query(
         `INSERT INTO tr_purchase_order_line
-          ("PurchaseOrderId","LineNum","ItemId","Description","UomId","Quantity","UnitPrice","DiscountPercent","LineAmount","VatAmount","DeliveryDate")
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+          ("PurchaseOrderId","LineNum","ItemId","Description","UomId","Quantity","UnitPrice","DiscountPercent","LineAmount","VatAmount","DeliveryDate",
+           "PurchaseRequestLineId","QuotationLineId","ContractLineId")
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
         [
           docId,
           i + 1,
@@ -294,6 +363,9 @@ export class ProcurementRepository {
           lineAmt.toFixed(2),
           vatAmt.toFixed(2),
           d.deliveryDate ?? null,
+          l.prLineId ?? null,
+          l.quotationLineId ?? null,
+          l.contractLineId ?? null,
         ]
       )
     }
@@ -305,8 +377,11 @@ export class ProcurementRepository {
       `SELECT l."Id" AS id, l."LineNum" AS "lineNum", l."ItemId" AS "itemId", i."Code" AS "itemCode",
               l."Description" AS description, u."Code" AS "uomCode", l."Quantity" AS quantity,
               l."UnitPrice" AS "unitPrice", l."DiscountPercent" AS "discountPercent",
-              l."LineAmount" AS "lineAmount", l."VatAmount" AS "vatAmount", l."ReceivedQty" AS "receivedQty"
+              l."LineAmount" AS "lineAmount", l."VatAmount" AS "vatAmount", l."UomId" AS "uomId",
+              p."ReceivedQty" AS "receivedQty", p."DraftReceiptQty" AS "draftReceiptQty",
+              greatest(l."Quantity" - p."ReceivedQty", 0) AS "remainingQty"
          FROM tr_purchase_order_line l
+         JOIN vw_po_line_progress p ON p."Id" = l."Id"
          JOIN mst_uom u ON u."Id" = l."UomId"
          LEFT JOIN mst_item i ON i."Id" = l."ItemId"
         WHERE l."PurchaseOrderId"=$1 ORDER BY l."LineNum"`,
@@ -322,6 +397,9 @@ export class ProcurementRepository {
       )
     )[0]
     if (!poRow) throw notFound('Purchase Order')
+    const poStatus = (await this.q.query<{ status: string; docNo: string }>(`SELECT "Status" AS status, "DocNo" AS "docNo" FROM tr_document WHERE "Id"=$1`, [poRow.id]))[0]!
+    if (!['APPROVED', 'ISSUED', 'ACKNOWLEDGED', 'PARTIALLY_RECEIVED', 'RECEIVED'].includes(poStatus.status))
+      throw rule(`${poStatus.docNo} is ${poStatus.status}: goods can only be received on an approved PO.`)
 
     if (poRow.bpId) {
       await this.q.query(`UPDATE tr_document SET "BpId"=$2 WHERE "Id"=$1`, [docId, poRow.bpId])
@@ -347,8 +425,11 @@ export class ProcurementRepository {
       ]
     )
 
-    const poLines = await this.q.query<{ id: number; unitPrice: string }>(
-      `SELECT "Id" AS id, "UnitPrice" AS "unitPrice" FROM tr_purchase_order_line WHERE "PurchaseOrderId"=$1 ORDER BY "LineNum"`,
+    const poLines = await this.q.query<{ id: number; unitPrice: string; lineNum: number; quantity: string; receivedQty: string; draftQty: string }>(
+      `SELECT l."Id" AS id, l."UnitPrice" AS "unitPrice", l."LineNum" AS "lineNum", l."Quantity" AS quantity,
+              p."ReceivedQty" AS "receivedQty", p."DraftReceiptQty" AS "draftQty"
+         FROM tr_purchase_order_line l JOIN vw_po_line_progress p ON p."Id" = l."Id"
+        WHERE l."PurchaseOrderId"=$1 ORDER BY l."LineNum"`,
       [poRow.id]
     )
 
@@ -356,6 +437,14 @@ export class ProcurementRepository {
     for (const [i, l] of d.lines.entries()) {
       const targetPoLine = l.poLineId ? poLines.find((p) => p.id === l.poLineId) : poLines[i] ?? poLines[0]
       if (!targetPoLine) throw notFound('Purchase Order line item')
+      if (qty(Number(l.acceptedQty) + Number(l.rejectedQty ?? 0)) !== qty(l.receivedQty))
+        throw rule(`Line ${targetPoLine.lineNum}: accepted + rejected must equal the received quantity.`)
+      // this GR's own draft lines were deleted before re-insert on update, so draftQty is other receipts only
+      const open = qty(Number(targetPoLine.quantity) - Number(targetPoLine.receivedQty) - Number(targetPoLine.draftQty))
+      if (d.receiptKind === 'RECEIPT' && qty(l.acceptedQty) > open)
+        throw rule(`PO line ${targetPoLine.lineNum}: only ${open} left to receive (other draft receipts included).`)
+      if (d.receiptKind === 'RETURN' && qty(l.acceptedQty) > qty(targetPoLine.receivedQty))
+        throw rule(`PO line ${targetPoLine.lineNum}: cannot return more than the ${qty(targetPoLine.receivedQty)} received.`)
       total += Number(l.acceptedQty) * Number(targetPoLine.unitPrice ?? 0)
       await this.q.query(
         `INSERT INTO tr_goods_receipt_line
@@ -373,6 +462,66 @@ export class ProcurementRepository {
       )
     }
     await this.q.query(`UPDATE tr_document SET "TotalAmount"=$2 WHERE "Id"=$1`, [docId, total.toFixed(2)])
+  }
+
+  /** PO id + receipt state for a GR document. */
+  async grPo(grId: number) {
+    return (await this.q.query<{ poId: number }>(`SELECT "PurchaseOrderId" AS "poId" FROM tr_goods_receipt WHERE "DocumentId"=$1`, [grId]))[0]?.poId
+  }
+
+  /** NONE / PARTIAL / FULL, from posted receipts of every PO line. */
+  async poReceiptState(poId: number) {
+    const r = (await this.q.query<{ any: boolean; all: boolean }>(
+      `SELECT bool_or("ReceivedQty" > 0) AS any, bool_and("ReceivedQty" >= "Quantity") AS all FROM vw_po_line_progress WHERE "PurchaseOrderId"=$1`, [poId]))[0]
+    return r?.all ? 'FULL' : r?.any ? 'PARTIAL' : 'NONE'
+  }
+
+  /** Approved PRs whose every line is fully on live POs. */
+  async fullyOrderedPrs(poId: number) {
+    return (await this.q.query<{ id: number }>(
+      `SELECT DISTINCT pr."Id" AS id
+         FROM tr_purchase_order_line pol
+         JOIN tr_purchase_request_line l ON l."Id" = pol."PurchaseRequestLineId"
+         JOIN tr_document pr ON pr."Id" = l."PurchaseRequestId"
+        WHERE pol."PurchaseOrderId"=$1 AND pr."Status"='APPROVED'
+          AND NOT EXISTS (SELECT 1 FROM vw_pr_line_progress p WHERE p."PurchaseRequestId" = pr."Id" AND p."OrderedQty" < p."Quantity")`, [poId])).map((r) => r.id)
+  }
+
+  /** Quotations of the same RFQ that are still SUBMITTED, except the given one. */
+  async rivalQuotations(quoId: number) {
+    return (await this.q.query<{ id: number }>(
+      `SELECT o."DocumentId" AS id
+         FROM tr_quotation me
+         JOIN tr_rfq_participant mp ON mp."Id" = me."RfqParticipantId"
+         JOIN tr_rfq_participant op ON op."RfqId" = mp."RfqId"
+         JOIN tr_quotation o ON o."RfqParticipantId" = op."Id"
+         JOIN tr_document od ON od."Id" = o."DocumentId"
+        WHERE me."DocumentId"=$1 AND o."DocumentId" <> $1 AND od."Status"='SUBMITTED' AND NOT od."IsDeleted"`, [quoId])).map((r) => r.id)
+  }
+
+  async quotationRfq(quoId: number) {
+    return (await this.q.query<{ rfqId: number; rfqStatus: string }>(
+      `SELECT p."RfqId" AS "rfqId", d."Status" AS "rfqStatus" FROM tr_quotation q
+         JOIN tr_rfq_participant p ON p."Id" = q."RfqParticipantId" JOIN tr_document d ON d."Id" = p."RfqId"
+        WHERE q."DocumentId"=$1`, [quoId]))[0]
+  }
+
+  /** Quotations received for an RFQ, for side-by-side comparison. */
+  async rfqQuotations(rfqId: number) {
+    return this.q.query(
+      `SELECT d."PublicId" AS id, d."DocNo" AS "docNo", d."Status" AS status, d."TotalAmount" AS "totalAmount", d."CurrencyCode" AS "currencyCode",
+              bp."PublicId" AS "bpId", bp."BpCode" AS "bpCode", bp."LegalName" AS "bpName",
+              q."ValidUntil" AS "validUntil", q."DeliveryTerms" AS "deliveryTerms", pt."Name" AS "paymentTermName",
+              (SELECT max(l."LeadTimeDays") FROM tr_quotation_line l WHERE l."QuotationId" = q."DocumentId") AS "leadTimeDays",
+              COALESCE((SELECT json_agg(json_build_object('rfqLineId', l."RfqLineId", 'unitPrice', l."UnitPrice", 'discountPercent', l."DiscountPercent", 'lineTotal', l."LineAmount") ORDER BY l."RfqLineId")
+                          FROM tr_quotation_line l WHERE l."QuotationId" = q."DocumentId"), '[]') AS lines
+         FROM tr_quotation q
+         JOIN tr_rfq_participant p ON p."Id" = q."RfqParticipantId"
+         JOIN tr_document d ON d."Id" = q."DocumentId"
+         JOIN mst_business_partner bp ON bp."Id" = p."BpId"
+         LEFT JOIN mst_payment_term pt ON pt."Id" = q."PaymentTermId"
+        WHERE p."RfqId"=$1 AND NOT d."IsDeleted" AND d."Status" <> 'DRAFT'
+        ORDER BY d."TotalAmount"`, [rfqId])
   }
 
   async clearSubtypeForUpdate(docId: number, docType: string) {

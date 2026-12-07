@@ -34,4 +34,11 @@ export const procurementController = {
   updateGr: async (c: C, id: string, body: any) => c.json({ data: await svc(c).updateGr(id, body) }),
 
   submit: async (c: C, id: string) => c.json({ data: await svc(c).submit(id) }),
+
+  issuePo: async (c: C, id: string, b: { remarks?: string }) => c.json({ data: await svc(c).issuePo(id, b.remarks) }),
+  closePo: async (c: C, id: string, b: { remarks?: string }) => c.json({ data: await svc(c).closePo(id, b.remarks) }),
+  closePr: async (c: C, id: string, b: { remarks?: string }) => c.json({ data: await svc(c).closePr(id, b.remarks) }),
+  closeRfq: async (c: C, id: string, b: { remarks?: string }) => c.json({ data: await svc(c).closeRfq(id, b.remarks) }),
+  awardQuo: async (c: C, id: string, b: { remarks?: string }) => c.json({ data: await svc(c).awardQuo(id, b.remarks) }),
+  rfqQuotations: async (c: C, id: string) => c.json({ data: await svc(c).rfqQuotations(id) }),
 }

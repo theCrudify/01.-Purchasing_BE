@@ -4,7 +4,7 @@ import { forbidden, notFound } from '../../core/errors'
 import { readFile, saveFile } from '../../core/storage'
 import { ApprovalRepository } from '../approval/approval.repository'
 import { withdraw } from '../approval/approval.engine'
-import { cancelDocument, loadDocument, restoreDocument, softDelete } from './document.core'
+import { canView, cancelDocument, loadDocument, restoreDocument, softDelete } from './document.core'
 import { DocumentRepository } from './document.repository'
 import type { ListQuery } from '../../core/list-query'
 
@@ -44,6 +44,18 @@ export class DocumentService {
         approvals,
         actableTaskIds: actable.map((t) => t.publicId),
       }
+    })
+  }
+
+  /** Linked documents in the flow, only the ones the caller may see. */
+  related(publicId: string) {
+    return this.run(publicId, async (q, d, r) => {
+      const out = []
+      for (const x of await r.related(d.id)) {
+        const row = await r.byId(x.id)
+        if (row && (await canView(q, this.actor, row))) out.push({ ...x, id: x.publicId, publicId: undefined })
+      }
+      return out
     })
   }
 

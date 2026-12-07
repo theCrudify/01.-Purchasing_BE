@@ -70,6 +70,11 @@ export const prCreate = z
           uomId: z.coerce.number().int().positive(),
           quantity: posDec,
           estimatedUnitPrice: dec.default(0),
+          detail: z.string().trim().max(2000).nullable().optional(), // specification
+          purpose: z.string().trim().max(500).nullable().optional(),
+          requiredDate: isoDate.nullable().optional(), // per line (raw material: ETA plant)
+          etaDate: isoDate.nullable().optional(),
+          inventoryQty: dec.nullable().optional(),
         })
       )
       .min(1, 'At least 1 line item is required')
@@ -129,6 +134,7 @@ export const rfqCreate = z
           uomId: z.coerce.number().int().positive(),
           quantity: posDec,
           specification: z.string().trim().max(2000).nullable().optional(),
+          prLineId: z.coerce.number().int().positive().nullable().optional(), // source PR line (approved PR)
         })
       )
       .min(1, 'At least 1 line item is required')
@@ -317,6 +323,8 @@ export const poCreate = z
     deliveryAddress: z.string().trim().max(500).nullable().optional(),
     freightAmount: dec.default(0),
     remarks: z.string().trim().max(2000).nullable().optional(),
+    quotationId: z.string().uuid().nullable().optional(), // awarded quotation this PO is placed on
+    contractId: z.string().uuid().nullable().optional(), // approved contract this PO releases against
     lines: z
       .array(
         z.object({
@@ -326,6 +334,9 @@ export const poCreate = z
           quantity: posDec,
           unitPrice: dec,
           discountPercent: dec.default(0),
+          prLineId: z.coerce.number().int().positive().nullable().optional(),
+          quotationLineId: z.coerce.number().int().positive().nullable().optional(),
+          contractLineId: z.coerce.number().int().positive().nullable().optional(),
         })
       )
       .min(1, 'At least 1 line item is required')
@@ -402,3 +413,5 @@ export type QuoCreate = z.infer<typeof quoCreate>
 export type CtrCreate = z.infer<typeof ctrCreate>
 export type PoCreate = z.infer<typeof poCreate>
 export type GrCreate = z.infer<typeof grCreate>
+
+export const reasonOpt = z.object({ remarks: z.string().trim().max(500).optional() }).strict()

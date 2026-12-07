@@ -80,6 +80,7 @@ export async function changeStatus(q: Queryable, actor: WfActor, id: number, to:
   await repo.setRemarks(opts.remarks ?? opts.cancelReason ?? '')
   await repo.setStatus(id, to, actor.id, { cancelReason: opts.cancelReason })
   await repo.setRemarks('')
+  await docTypeHooks(d.docType).afterStatusChange?.(q, { documentId: id, docType: d.docType, from: d.status, to, actor })
   return { ...d, status: to }
 }
 

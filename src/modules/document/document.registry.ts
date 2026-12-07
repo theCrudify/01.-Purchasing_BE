@@ -13,6 +13,8 @@ export type DocTypeHooks = {
   canView?: (q: Queryable, actor: WfActor, doc: DocRow) => Promise<boolean>
   /** Runs inside the deciding transaction after the document status has moved; throw to roll everything back. */
   onApprovalFinished?: (q: Queryable, e: ApprovalFinishedEvent) => Promise<void>
+  /** Runs inside the same transaction after any status move (approval, submit, cancel); throw to roll back. */
+  afterStatusChange?: (q: Queryable, e: { documentId: number; docType: string; from: string; to: string; actor: WfActor }) => Promise<void>
 }
 
 const hooks = new Map<string, DocTypeHooks>()
